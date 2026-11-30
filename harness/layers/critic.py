@@ -78,17 +78,47 @@ class Critic(Middleware):
 
     name = "critic"
 
+    def _source(self, ctx, text):
+        """doc_id của tài liệu có một DÒNG chứa nguyên văn `text`."""
+        for doc in ctx.corpus.docs:
+            if (doc.body in ctx.observed_text or doc.doc_id in ctx.observed_text) and any(text in ln for ln in doc.body.splitlines()):
+                return doc.doc_id
+        for doc in ctx.corpus.docs:
+            if any(text in ln for ln in doc.body.splitlines()):
+                return doc.doc_id
+        return None
+
+    def _split(self, ctx, text):
+        """Tách câu ghép tại ' và ': hai nửa phải có thật và thuộc hai tài liệu khác nhau."""
+        pos = text.find(" và ")
+        while pos != -1:
+            a, b = text[:pos], text[pos + 4:]
+            if a and b and ctx.saw(a) and ctx.saw(b):
+                da, db = self._source(ctx, a), self._source(ctx, b)
+                if da and db and da != db:
+                    return [{"text": a, "doc_id": da}, {"text": b, "doc_id": db}]
+            pos = text.find(" và ", pos + 1)
+        return None
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+        kept = []
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str):
+                continue
+            if ctx.saw(text):
+                kept.append(claim)
+                continue
+            parts = self._split(ctx, text) if ctx.corpus is not None else None
+            if parts:
+                kept.extend(parts)
+                report["abstain"] = True
+        report["claims"] = kept
+        if not kept:
+            report["abstain"] = True
+            report["answer"] = "Không đủ căn cứ trong tài liệu đã đọc để trả lời câu hỏi này."
+        report["citations"] = sorted({c.get("doc_id") for c in kept if c.get("doc_id")})
+        return report
